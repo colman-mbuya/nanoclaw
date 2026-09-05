@@ -839,29 +839,6 @@ registerChannelAdapter('whatsapp', {
             // dropping the attachment (or the whole message, if uncaptioned).
             content = appendMediaFailureNote(content, failures);
 
-            // MODULE-HOOK:voice-transcription — replace audio attachments that
-            // are WhatsApp voice notes (ptt=true or opus codec) with an inline
-            // `[Voice: <transcript>]` prefix on the message text. FORK CUSTOMIZATION (#1).
-            const incomingIsVoice = !!(normalized.audioMessage && isVoiceMessage(normalized.audioMessage));
-            if (incomingIsVoice) {
-              const audioAtt = attachments.find((a) => a.type === 'audio');
-              if (audioAtt) {
-                // localPath is relative to DATA_DIR (e.g. 'attachments/foo.ogg')
-                // — resolve to an absolute path the transcription module can read.
-                const absPath = path.resolve(DATA_DIR, audioAtt.localPath);
-                const transcript = await transcribeAudioFile(absPath);
-                if (transcript) {
-                  const prefix = `[Voice: ${transcript}]`;
-                  content = content ? `${prefix}\n${content}` : prefix;
-                  log.info('Transcribed voice message', { chatJid, length: transcript.length });
-                }
-              }
-            }
-            // MODULE-HOOK:tts-mirror — remember whether the most recent inbound
-            // on this chat was a voice note. deliver() checks this to decide
-            // whether to ALSO send a TTS audio reply. FORK CUSTOMIZATION (#1).
-            markInboundVoice(chatJid, incomingIsVoice);
-
             // Skip empty protocol messages (no text and no attachments)
             if (!content && attachments.length === 0) continue;
 
@@ -883,6 +860,33 @@ registerChannelAdapter('whatsapp', {
               if (!isSelfChat) continue;
               if (sentMessageCache.has(msg.key.id || '')) continue;
             }
+
+            // MODULE-HOOK:voice-transcription — replace audio attachments that
+            // are WhatsApp voice notes (ptt=true or opus codec) with an inline
+            // `[Voice: <transcript>]` prefix on the message text. Placed AFTER the
+            // fromMe echo filter so the bot's own TTS-mirror voice notes (echoed
+            // back by Baileys) are never transcribed — that would be a wasted
+            // paid Whisper call and would corrupt the last-inbound-voice flag.
+            // FORK CUSTOMIZATION (#1).
+            const incomingIsVoice = !!(normalized.audioMessage && isVoiceMessage(normalized.audioMessage));
+            if (incomingIsVoice) {
+              const audioAtt = attachments.find((a) => a.type === 'audio');
+              if (audioAtt) {
+                // localPath is relative to DATA_DIR (e.g. 'attachments/foo.ogg')
+                // — resolve to an absolute path the transcription module can read.
+                const absPath = path.resolve(DATA_DIR, audioAtt.localPath);
+                const transcript = await transcribeAudioFile(absPath);
+                if (transcript) {
+                  const prefix = `[Voice: ${transcript}]`;
+                  content = content ? `${prefix}\n${content}` : prefix;
+                  log.info('Transcribed voice message', { chatJid, length: transcript.length });
+                }
+              }
+            }
+            // MODULE-HOOK:tts-mirror — remember whether the most recent (real,
+            // non-echo) inbound on this chat was a voice note. deliver() checks
+            // this to decide whether to ALSO send a TTS audio reply. FORK CUSTOMIZATION (#1).
+            markInboundVoice(chatJid, incomingIsVoice);
 
             const isBotMessage = WHATSAPP_SHARED ? content.startsWith(`${ASSISTANT_NAME}:`) : false;
 
