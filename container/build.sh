@@ -131,6 +131,10 @@ if [ -z "${INSTALL_CJK_FONTS:-}" ] && [ -f "../.env" ]; then
 fi
 
 BUILD_ARGS=()
+# Bake a passwd/group entry for the runtime uid/gid. The host spawns the
+# container as --user $(id -u):$(id -g); without a matching entry OpenSSH (used
+# for git-over-SSH) fatally errors via getpwuid(). FORK CUSTOMIZATION.
+BUILD_ARGS+=(--build-arg "HOST_UID=$(id -u)" --build-arg "HOST_GID=$(id -g)")
 if [ "${INSTALL_CJK_FONTS:-false}" = "true" ]; then
     if [ "$PULL" = "true" ]; then
         # A pulled image ships whatever font set its publisher baked in; this

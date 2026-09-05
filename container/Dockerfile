@@ -50,6 +50,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         git \
         tini \
         unzip \
+        zip \
+        openssh-client \
     && if [ "$INSTALL_CJK_FONTS" = "true" ]; then \
         apt-get install -y --no-install-recommends fonts-noto-cjk; \
        fi \
@@ -130,6 +132,25 @@ RUN mkdir -p /workspace/group /workspace/extra && \
 # Drop setuid-root from the binaries Debian ships (mount, su, passwd, ...). The
 # agent runs unprivileged and needs none of them.
 RUN find / -xdev -perm -4000 -type f -exec chmod u-s {} + || true
+
+# ---- firecrawl-cli (npm, not pnpm) -------------------------------------------
+# Installed with npm rather than added to cli-tools.json: firecrawl-cli fails
+# under pnpm's strict resolution (zod-to-json-schema ERR_PACKAGE_PATH_NOT_EXPORTED).
+# Binary lands at /usr/local/bin/firecrawl. FORK CUSTOMIZATION.
+RUN npm install -g firecrawl-cli
+
+# ---- Runtime uid passwd entry (git-over-SSH) --------------------------------
+# The host spawns with --user <uid>:<gid> (runAs) to match host file ownership.
+# That uid has no /etc/passwd entry, which makes OpenSSH fatally error via
+# getpwuid(). Bake an entry (guarded; no-op when the uid already exists, e.g.
+# 1000). Declared low so a HOST_UID change invalidates only these last layers.
+# FORK CUSTOMIZATION.
+ARG HOST_UID=1000
+ARG HOST_GID=1000
+RUN if ! getent group "${HOST_GID}" >/dev/null; then echo "agent:x:${HOST_GID}:" >> /etc/group; fi && \
+    if ! getent passwd "${HOST_UID}" >/dev/null; then \
+      echo "agent:x:${HOST_UID}:${HOST_GID}:agent:/home/node:/bin/bash" >> /etc/passwd; \
+    fi
 
 USER node
 WORKDIR /workspace/group
