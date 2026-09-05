@@ -42,6 +42,10 @@ import { isSafeAttachmentName } from '../attachment-safety.js';
 import { DATA_DIR } from '../config.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
+// FORK CUSTOMIZATION (#1): voice-transcription (inbound Whisper) + tts-mirror
+// (outbound voice-note reply). Plain function libraries, not registry modules.
+import { isVoiceMessage, transcribeAudioFile } from '../modules/voice-transcription/index.js';
+import { markInboundVoice, shouldMirrorVoice, synthesizeSpeech } from '../modules/tts-mirror/index.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
 import type {
@@ -428,10 +432,6 @@ registerChannelAdapter('whatsapp', {
     let botLidUser: string | undefined;
     let botPhoneJid: string | undefined;
 
-    // Outgoing queue for messages sent while disconnected
-    const outgoingQueue: Array<{ jid: string; text: string; mentions?: string[] }> = [];
-    let flushing = false;
-
     // Sent message cache for retry/re-encrypt requests
     const sentMessageCache = new Map<string, any>();
 
@@ -548,25 +548,6 @@ registerChannelAdapter('whatsapp', {
       }
     }
 
-    async function flushOutgoingQueue(): Promise<void> {
-      if (flushing || outgoingQueue.length === 0) return;
-      flushing = true;
-      try {
-        log.info('Flushing outgoing message queue', { count: outgoingQueue.length });
-        while (outgoingQueue.length > 0) {
-          const item = outgoingQueue.shift()!;
-          const payload: { text: string; mentions?: string[] } = { text: item.text };
-          if (item.mentions && item.mentions.length > 0) payload.mentions = item.mentions;
-          const sent = await sock.sendMessage(item.jid, payload);
-          if (sent?.key?.id && sent.message) {
-            sentMessageCache.set(sent.key.id, sent.message);
-          }
-        }
-      } finally {
-        flushing = false;
-      }
-    }
-
     /** Download media from an inbound message, save to /workspace/attachments/. */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     async function downloadInboundMedia(
@@ -624,28 +605,26 @@ registerChannelAdapter('whatsapp', {
     }
 
     async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
+      // Throw on disconnect / send error rather than silently queueing. The
+      // host's delivery worker has its own retry loop with backoff
+      // (MAX_DELIVERY_ATTEMPTS in delivery.ts) and marks delivered exactly once
+      // per message_out row. The previous internal-queue path produced
+      // duplicate user-visible sends: the queue would flush on reconnect AND
+      // the host's next poll would retry the same row. FORK CUSTOMIZATION (#4).
       if (!connected) {
-        outgoingQueue.push({ jid, text, mentions });
-        log.info('WA disconnected, message queued', { jid, queueSize: outgoingQueue.length });
-        return;
+        throw new Error('WhatsApp socket disconnected');
       }
-      try {
-        const payload: { text: string; mentions?: string[] } = { text };
-        if (mentions && mentions.length > 0) payload.mentions = mentions;
-        const sent = await sock.sendMessage(jid, payload);
-        if (sent?.key?.id && sent.message) {
-          sentMessageCache.set(sent.key.id, sent.message);
-          if (sentMessageCache.size > SENT_MESSAGE_CACHE_MAX) {
-            const oldest = sentMessageCache.keys().next().value!;
-            sentMessageCache.delete(oldest);
-          }
+      const payload: { text: string; mentions?: string[] } = { text };
+      if (mentions && mentions.length > 0) payload.mentions = mentions;
+      const sent = await sock.sendMessage(jid, payload);
+      if (sent?.key?.id && sent.message) {
+        sentMessageCache.set(sent.key.id, sent.message);
+        if (sentMessageCache.size > SENT_MESSAGE_CACHE_MAX) {
+          const oldest = sentMessageCache.keys().next().value!;
+          sentMessageCache.delete(oldest);
         }
-        return sent?.key?.id ?? undefined;
-      } catch (err) {
-        outgoingQueue.push({ jid, text, mentions });
-        log.warn('Failed to send, message queued', { jid, err, queueSize: outgoingQueue.length });
-        return undefined;
       }
+      return sent?.key?.id ?? undefined;
     }
 
     // --- Socket creation ---
@@ -793,9 +772,6 @@ registerChannelAdapter('whatsapp', {
             }
           }
 
-          // Flush queued messages
-          flushOutgoingQueue().catch((err) => log.error('Failed to flush outgoing queue', { err }));
-
           // Group sync
           syncGroupMetadata().catch((err) => log.error('Initial group sync failed', { err }));
           if (!groupSyncTimerStarted) {
@@ -862,6 +838,29 @@ registerChannelAdapter('whatsapp', {
             // sent even when it couldn't be fetched — instead of silently
             // dropping the attachment (or the whole message, if uncaptioned).
             content = appendMediaFailureNote(content, failures);
+
+            // MODULE-HOOK:voice-transcription — replace audio attachments that
+            // are WhatsApp voice notes (ptt=true or opus codec) with an inline
+            // `[Voice: <transcript>]` prefix on the message text. FORK CUSTOMIZATION (#1).
+            const incomingIsVoice = !!(normalized.audioMessage && isVoiceMessage(normalized.audioMessage));
+            if (incomingIsVoice) {
+              const audioAtt = attachments.find((a) => a.type === 'audio');
+              if (audioAtt) {
+                // localPath is relative to DATA_DIR (e.g. 'attachments/foo.ogg')
+                // — resolve to an absolute path the transcription module can read.
+                const absPath = path.resolve(DATA_DIR, audioAtt.localPath);
+                const transcript = await transcribeAudioFile(absPath);
+                if (transcript) {
+                  const prefix = `[Voice: ${transcript}]`;
+                  content = content ? `${prefix}\n${content}` : prefix;
+                  log.info('Transcribed voice message', { chatJid, length: transcript.length });
+                }
+              }
+            }
+            // MODULE-HOOK:tts-mirror — remember whether the most recent inbound
+            // on this chat was a voice note. deliver() checks this to decide
+            // whether to ALSO send a TTS audio reply. FORK CUSTOMIZATION (#1).
+            markInboundVoice(chatJid, incomingIsVoice);
 
             // Skip empty protocol messages (no text and no attachments)
             if (!content && attachments.length === 0) continue;
@@ -1039,29 +1038,34 @@ registerChannelAdapter('whatsapp', {
 
         if (!text && !hasFiles) return;
 
-        // Send file attachments (first file gets the caption, rest are captionless)
+        // Send file attachments (first file gets the caption, rest are
+        // captionless). Throws on disconnect / send error rather than
+        // swallowing — the host's delivery worker owns retry (backoff +
+        // MAX_DELIVERY_ATTEMPTS) and marks delivered exactly once per
+        // message_out row. Swallowing here made the host markDelivered a row
+        // that wasn't actually sent, producing duplicate user-visible sends on
+        // the next retry / reconnect. FORK CUSTOMIZATION (#4).
         if (hasFiles) {
+          if (!connected) {
+            throw new Error('WhatsApp socket disconnected');
+          }
           let captionUsed = false;
           for (const file of message.files!) {
-            try {
-              const ext = path.extname(file.filename).toLowerCase();
-              let caption: string | undefined;
-              let captionMentions: string[] | undefined;
-              if (!captionUsed && text) {
-                const formatted = formatWhatsApp(text);
-                caption = formatted.text;
-                captionMentions = formatted.mentions.length > 0 ? formatted.mentions : undefined;
-              }
-              const mediaMsg = buildMediaMessage(file.data, file.filename, ext, caption);
-              if (captionMentions) mediaMsg.mentions = captionMentions;
-              const sent = await sock.sendMessage(platformId, mediaMsg);
-              if (sent?.key?.id && sent.message) {
-                sentMessageCache.set(sent.key.id, sent.message);
-              }
-              if (caption) captionUsed = true;
-            } catch (err) {
-              log.error('Failed to send file', { platformId, filename: file.filename, err });
+            const ext = path.extname(file.filename).toLowerCase();
+            let caption: string | undefined;
+            let captionMentions: string[] | undefined;
+            if (!captionUsed && text) {
+              const formatted = formatWhatsApp(text);
+              caption = formatted.text;
+              captionMentions = formatted.mentions.length > 0 ? formatted.mentions : undefined;
             }
+            const mediaMsg = buildMediaMessage(file.data, file.filename, ext, caption);
+            if (captionMentions) mediaMsg.mentions = captionMentions;
+            const sent = await sock.sendMessage(platformId, mediaMsg);
+            if (sent?.key?.id && sent.message) {
+              sentMessageCache.set(sent.key.id, sent.message);
+            }
+            if (caption) captionUsed = true;
           }
           if (captionUsed) return; // Text was sent as caption
         }
@@ -1069,7 +1073,36 @@ registerChannelAdapter('whatsapp', {
         if (text) {
           const { text: formatted, mentions } = formatWhatsApp(text);
           const prefixed = WHATSAPP_SHARED ? `${ASSISTANT_NAME}: ${formatted}` : formatted;
-          return sendRawMessage(platformId, prefixed, mentions);
+          const msgId = await sendRawMessage(platformId, prefixed, mentions);
+
+          // MODULE-HOOK:tts-mirror — if the user's most recent inbound on this
+          // chat was a voice note, also send a TTS-synthesised voice note
+          // alongside the text. Best-effort: failures are logged and ignored
+          // since the text already went out. Synthesise from the raw `text`,
+          // not the WhatsApp-formatted string. FORK CUSTOMIZATION (#1).
+          if (shouldMirrorVoice(platformId)) {
+            try {
+              const audio = await synthesizeSpeech(text);
+              if (audio) {
+                const sent = await sock.sendMessage(platformId, {
+                  audio,
+                  mimetype: 'audio/ogg; codecs=opus',
+                  ptt: true,
+                });
+                if (sent?.key?.id && sent.message) {
+                  sentMessageCache.set(sent.key.id, sent.message);
+                }
+                log.info('Voice mirror sent', {
+                  platformId,
+                  textLength: text.length,
+                  audioBytes: audio.length,
+                });
+              }
+            } catch (err) {
+              log.warn('Voice mirror send failed (text already sent)', { platformId, err });
+            }
+          }
+          return msgId;
         }
       },
 
