@@ -602,6 +602,46 @@ export async function buildMounts(
     });
   }
 
+  // Inbound channel attachments (voice notes, images, documents). Nested RO
+  // mount inside /workspace so the agent can read them at the path the
+  // inbound-message formatter advertises (`/workspace/attachments/<name>`).
+  // Channel adapters save inbound media to `DATA_DIR/attachments/` directly
+  // (not per-session inboxes), leaving the files outside the session-dir mount;
+  // without this nested mount the agent sees the localPath but not the file.
+  // `data/attachments` is under neither materialsRoot nor surfaceRoots, so it
+  // is 'allowlisted-extra' (admitted unconditionally by mountAllowed).
+  // Single-tenant note: shared across all groups. FORK CUSTOMIZATION.
+  const attachmentsDir = path.join(DATA_DIR, 'attachments');
+  if (fs.existsSync(attachmentsDir)) {
+    mounts.push({
+      hostPath: attachmentsDir,
+      containerPath: '/workspace/attachments',
+      readonly: true,
+      mountClass: 'allowlisted-extra',
+      scope,
+    });
+  }
+
+  // Per-group SSH credentials for git over SSH. If a host-side ssh dir exists
+  // for this group (data/agent-ssh/<folder>/ holding a dedicated key + config +
+  // known_hosts), mount it read-only at /home/node/.ssh so the agent's git can
+  // authenticate with a repo-scoped key. Kept outside /workspace so the key is
+  // not visible in the agent's working tree. Container runs as the same uid as
+  // the host owner (runAs --user), so a 600 key file loads cleanly under ssh
+  // strict mode; the baked passwd entry (Dockerfile HOST_UID) keeps OpenSSH's
+  // getpwuid() from fatally erroring. `data/agent-ssh` is under neither
+  // materialsRoot nor surfaceRoots, so it is 'allowlisted-extra'. FORK CUSTOMIZATION.
+  const groupSshDir = path.join(DATA_DIR, 'agent-ssh', agentGroup.folder);
+  if (fs.existsSync(groupSshDir)) {
+    mounts.push({
+      hostPath: groupSshDir,
+      containerPath: '/home/node/.ssh',
+      readonly: true,
+      mountClass: 'allowlisted-extra',
+      scope,
+    });
+  }
+
   // Additional mounts from container config — already vetted by the allowlist.
   if (containerConfig.additionalMounts && containerConfig.additionalMounts.length > 0) {
     const validated = validateAdditionalMounts(containerConfig.additionalMounts, agentGroup.name);
