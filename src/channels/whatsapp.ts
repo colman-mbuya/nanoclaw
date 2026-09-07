@@ -1079,12 +1079,18 @@ registerChannelAdapter('whatsapp', {
           const prefixed = WHATSAPP_SHARED ? `${ASSISTANT_NAME}: ${formatted}` : formatted;
           const msgId = await sendRawMessage(platformId, prefixed, mentions);
 
-          // MODULE-HOOK:tts-mirror — if the user's most recent inbound on this
-          // chat was a voice note, also send a TTS-synthesised voice note
-          // alongside the text. Best-effort: failures are logged and ignored
-          // since the text already went out. Synthesise from the raw `text`,
-          // not the WhatsApp-formatted string. FORK CUSTOMIZATION (#1).
+          // MODULE-HOOK:tts-mirror — reply with a TTS voice note ONLY when the
+          // user's most recent inbound on this chat was a voice note, and only
+          // once per such note. We CONSUME the flag here (set it false) so this
+          // fires for the direct reply and nothing else — later messages this
+          // turn, and unrelated deliveries such as scheduled-task results, stay
+          // text-only. (The flag used to be reset incidentally by the echo of
+          // Data's own text reply arriving before the fromMe filter; moving
+          // voice handling below that filter removed that reset and let the flag
+          // leak onto scheduled-task deliveries — hence this explicit consume.)
+          // Best-effort; synthesise from raw `text`. FORK CUSTOMIZATION (#1).
           if (shouldMirrorVoice(platformId)) {
+            markInboundVoice(platformId, false); // consume: one voice reply per inbound voice note
             try {
               const audio = await synthesizeSpeech(text);
               if (audio) {
