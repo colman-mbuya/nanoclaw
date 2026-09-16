@@ -39,6 +39,7 @@ import {
 import type { GroupMetadata, WAMessageKey, WAMessage, WASocket } from '@whiskeysockets/baileys';
 
 import { isSafeAttachmentName } from '../attachment-safety.js';
+import { attachmentPartition } from '../attachment-partition.js';
 import { DATA_DIR } from '../config.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
@@ -548,11 +549,18 @@ registerChannelAdapter('whatsapp', {
       }
     }
 
-    /** Download media from an inbound message, save to /workspace/attachments/. */
+    /**
+     * Download media from an inbound message, save under this conversation's
+     * attachment partition (data/attachments/<partition>/). The container-facing
+     * `localPath` stays `attachments/<name>` because buildMounts maps the
+     * per-conversation partition dir onto `/workspace/attachments`, flattening
+     * the partition. FORK CUSTOMIZATION — per-group attachment isolation.
+     */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     async function downloadInboundMedia(
       msg: WAMessage,
       normalized: any,
+      chatJid: string,
     ): Promise<{
       attachments: Array<{ type: string; name: string; localPath: string }>;
       failures: string[];
@@ -590,7 +598,7 @@ registerChannelAdapter('whatsapp', {
               replacement: filename,
             });
           }
-          const attachDir = path.join(DATA_DIR, 'attachments');
+          const attachDir = path.join(DATA_DIR, 'attachments', attachmentPartition('whatsapp', chatJid));
           fs.mkdirSync(attachDir, { recursive: true });
           const filePath = path.join(attachDir, filename);
           fs.writeFileSync(filePath, buffer);
@@ -832,7 +840,7 @@ registerChannelAdapter('whatsapp', {
             content = rewriteBotLidMention(content, WHATSAPP_SHARED, botLidUser, ASSISTANT_NAME);
 
             // Download media attachments (images, video, audio, documents)
-            const { attachments, failures } = await downloadInboundMedia(msg, normalized);
+            const { attachments, failures } = await downloadInboundMedia(msg, normalized, chatJid);
 
             // Surface failed downloads as text so the agent knows media was
             // sent even when it couldn't be fetched — instead of silently
@@ -872,9 +880,15 @@ registerChannelAdapter('whatsapp', {
             if (incomingIsVoice) {
               const audioAtt = attachments.find((a) => a.type === 'audio');
               if (audioAtt) {
-                // localPath is relative to DATA_DIR (e.g. 'attachments/foo.ogg')
-                // — resolve to an absolute path the transcription module can read.
-                const absPath = path.resolve(DATA_DIR, audioAtt.localPath);
+                // The file lives in this conversation's attachment partition;
+                // localPath is the flattened container-facing path, so resolve
+                // the real host path via the partition + the file name.
+                const absPath = path.resolve(
+                  DATA_DIR,
+                  'attachments',
+                  attachmentPartition('whatsapp', chatJid),
+                  audioAtt.name,
+                );
                 const transcript = await transcribeAudioFile(absPath);
                 if (transcript) {
                   const prefix = `[Voice: ${transcript}]`;

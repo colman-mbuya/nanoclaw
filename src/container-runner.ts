@@ -23,6 +23,7 @@ import {
   INSTALL_SLUG,
   TIMEZONE,
 } from './config.js';
+import { attachmentPartition } from './attachment-partition.js';
 import { CONTAINER_PLUGINS_DIR, materializeContainerJson } from './container-config.js';
 import { getContainerConfig } from './db/container-configs.js';
 import { updateContainerConfigScalars } from './db/container-configs.js';
@@ -30,6 +31,7 @@ import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
 import { composeGroupClaudeMd } from './claude-md-compose.js';
 import { getAgentGroup } from './db/agent-groups.js';
 import { getDb, hasTable } from './db/connection.js';
+import { getMessagingGroup } from './db/messaging-groups.js';
 import { getSession } from './db/sessions.js';
 import { getSessionDriver, isSessionEventsDriver } from './drivers/index.js';
 import type { SupervisedHandle, SupervisedSnapshot } from './drivers/session-events.js';
@@ -605,21 +607,30 @@ export async function buildMounts(
   // Inbound channel attachments (voice notes, images, documents). Nested RO
   // mount inside /workspace so the agent can read them at the path the
   // inbound-message formatter advertises (`/workspace/attachments/<name>`).
-  // Channel adapters save inbound media to `DATA_DIR/attachments/` directly
-  // (not per-session inboxes), leaving the files outside the session-dir mount;
-  // without this nested mount the agent sees the localPath but not the file.
-  // `data/attachments` is under neither materialsRoot nor surfaceRoots, so it
+  // Channel adapters save inbound media under a PER-CONVERSATION partition
+  // (`DATA_DIR/attachments/<partition>/`, see attachment-partition.ts), not
+  // per-session inboxes, so the files are outside the session-dir mount; this
+  // nested mount exposes exactly this session's conversation partition and no
+  // other group's. A session is tied to one messaging group (conversation);
+  // task/agent-only sessions (no messaging group) get no attachments mount.
+  // The partition dir is under neither materialsRoot nor surfaceRoots, so it
   // is 'allowlisted-extra' (admitted unconditionally by mountAllowed).
-  // Single-tenant note: shared across all groups. FORK CUSTOMIZATION.
-  const attachmentsDir = path.join(DATA_DIR, 'attachments');
-  if (fs.existsSync(attachmentsDir)) {
-    mounts.push({
-      hostPath: attachmentsDir,
-      containerPath: '/workspace/attachments',
-      readonly: true,
-      mountClass: 'allowlisted-extra',
-      scope,
-    });
+  // FORK CUSTOMIZATION — per-group attachment isolation.
+  if (session.messaging_group_id) {
+    const mg = await getMessagingGroup(session.messaging_group_id);
+    if (mg) {
+      const partition = attachmentPartition(mg.channel_type, mg.platform_id);
+      const attachmentsDir = path.join(DATA_DIR, 'attachments', partition);
+      if (fs.existsSync(attachmentsDir)) {
+        mounts.push({
+          hostPath: attachmentsDir,
+          containerPath: '/workspace/attachments',
+          readonly: true,
+          mountClass: 'allowlisted-extra',
+          scope,
+        });
+      }
+    }
   }
 
   // Per-group SSH credentials for git over SSH. If a host-side ssh dir exists
