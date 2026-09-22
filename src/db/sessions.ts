@@ -7,8 +7,8 @@ export const TASKS_SYSTEM_THREAD_ID = 'system:tasks';
 
 export async function createSession(session: Session): Promise<void> {
   await getDb().run(
-    `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
-       VALUES (@id, @agent_group_id, @messaging_group_id, @thread_id, @agent_provider, @status, @container_status, @last_active, @created_at)`,
+    `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, model, status, container_status, last_active, created_at)
+       VALUES (@id, @agent_group_id, @messaging_group_id, @thread_id, @agent_provider, @model, @status, @container_status, @last_active, @created_at)`,
     session,
   );
 }
@@ -125,7 +125,7 @@ export async function getRunningSessions(): Promise<Session[]> {
 
 export async function updateSession(
   id: string,
-  updates: Partial<Pick<Session, 'status' | 'container_status' | 'last_active' | 'agent_provider'>>,
+  updates: Partial<Pick<Session, 'status' | 'container_status' | 'last_active' | 'agent_provider' | 'model'>>,
 ): Promise<void> {
   const fields: string[] = [];
   const values: Record<string, unknown> = { id };

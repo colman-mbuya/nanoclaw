@@ -221,6 +221,7 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
       messaging_group_id: null,
       thread_id: null,
       agent_provider: null,
+      model: null,
       status: 'active',
       container_status: 'stopped',
       last_active: null,

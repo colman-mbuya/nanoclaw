@@ -77,6 +77,7 @@ describe('destinations CLI custom ops project to inbound.db (#2465)', () => {
         messaging_group_id: null,
         thread_id: threadId,
         agent_provider: null,
+        model: null,
         status: 'active',
         container_status: 'stopped',
         last_active: null,

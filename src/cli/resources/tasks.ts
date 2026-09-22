@@ -11,6 +11,7 @@ import {
   isTaskThread,
   taskThreadId,
   TASKS_SYSTEM_THREAD_ID,
+  updateSession,
 } from '../../db/sessions.js';
 import type { TaskUpdate } from '../../mailbox/index.js';
 import { parseTaskContent } from '../../modules/scheduling/task-content.js';
@@ -39,6 +40,7 @@ type TaskRow = ScheduledTaskRow;
 interface ScopedSession {
   id: string;
   agent_group_id: string;
+  model?: string | null;
 }
 
 function str(value: unknown): string | undefined {
@@ -78,7 +80,7 @@ async function ownSession(sessionId: string, ctx: CallerContext): Promise<Scoped
   if (ctx.caller === 'agent' && session.agent_group_id !== ctx.agentGroupId) {
     throw new Error(`session not found: ${sessionId}`);
   }
-  return { id: session.id, agent_group_id: session.agent_group_id };
+  return { id: session.id, agent_group_id: session.agent_group_id, model: session.model };
 }
 
 async function selectedSessions(
@@ -95,11 +97,12 @@ async function selectedSessions(
     return (await findTaskSessions(group, includeClosed)).map((s) => ({
       id: s.id,
       agent_group_id: s.agent_group_id,
+      model: s.model,
     }));
   }
 
   if (ctx.caller === 'agent') return [];
-  return (await getActiveSessions()).map((s) => ({ id: s.id, agent_group_id: s.agent_group_id }));
+  return (await getActiveSessions()).map((s) => ({ id: s.id, agent_group_id: s.agent_group_id, model: s.model }));
 }
 
 function withInbound<T>(session: ScopedSession, fn: (mailbox: InboundMailbox) => T): Promise<T | undefined> {
@@ -121,6 +124,8 @@ function toOutput(session: ScopedSession, row: TaskRow) {
     origin_session_id: content.originSessionId, // which session created the task (null for CLI-created)
     created_at: row.timestamp,
     tries: row.tries,
+    // Per-task model override (null = follow the group model). FORK CUSTOMIZATION.
+    model: session.model ?? null,
   };
 }
 
@@ -154,10 +159,14 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
     dangerouslyOverrideRecurrenceLimit: bool(args.dangerously_override_recurrence_limit),
     timezone: await resolveGroupTimezone(group),
   });
+  // Per-task model override (FORK CUSTOMIZATION): --model pins this task's
+  // dedicated session to a model; omitted leaves it following the group model.
+  const model = normalizeNullableString(args.model);
   const { session, row } = await createScheduledTask(group, prepared, {
     originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null,
+    ...(model !== undefined && { model }),
   });
-  return toOutput(session, row);
+  return toOutput({ ...session, model: model ?? null }, row);
 }
 
 /**
@@ -354,15 +363,28 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
     update.recurrence = recurrence;
   }
   if (script !== undefined) update.script = script;
+
+  // --model is a SESSION field (per-task model override), not a task-row field,
+  // so it is applied via updateSession on the series' dedicated session rather
+  // than through the mailbox. FORK CUSTOMIZATION.
+  const model = normalizeNullableString(args.model);
+
   const fields = Object.keys(update);
-  if (fields.length === 0) throw new Error('nothing to update');
+  if (fields.length === 0 && model === undefined) throw new Error('nothing to update');
 
   let touched = 0;
   for (const session of await selectedSessions(args, ctx)) {
-    touched += (await withInbound(session, (mailbox) => mailbox.updateTask(id, update))) ?? 0;
+    const hasRow = await withInbound(session, (mailbox) => {
+      if (!mailbox.getTask(id)) return false;
+      if (fields.length > 0) mailbox.updateTask(id, update);
+      return true;
+    });
+    if (!hasRow) continue;
+    if (model !== undefined) await updateSession(session.id, { model: model ?? null });
+    touched += 1;
   }
   if (touched === 0) throw new Error(`no live task matched: ${id}`);
-  return { series_id: id, touched, fields };
+  return { series_id: id, touched, fields: [...fields, ...(model !== undefined ? ['model'] : [])] };
 }
 
 async function cancelTaskCommand(args: Record<string, unknown>, ctx: CallerContext) {
@@ -524,6 +546,12 @@ registerResource({
           description: 'Pre-task gate script (bash) — see the --script contract above.',
         },
         {
+          name: 'model',
+          type: 'string',
+          description:
+            'Optional model this task runs on (e.g. claude-sonnet-4-6). Omit to use the agent group’s current model (the default). Free-form — forwarded to the provider; a bad id fails at run time.',
+        },
+        {
           name: 'group',
           type: 'string',
           description: 'Agent group id (host callers; auto-filled to your own group inside a container).',
@@ -579,6 +607,11 @@ registerResource({
             'Schedule more than 4 fires/day anyway. Only after the user explicitly confirmed they understand the quota/token cost and you agree it is right.',
         },
         { name: 'script', type: 'string', description: 'New pre-task script; "null"/"none" removes it.' },
+        {
+          name: 'model',
+          type: 'string',
+          description: 'Set the model this task runs on; "null"/"none" clears it (back to the group model).',
+        },
         {
           name: 'group',
           type: 'string',

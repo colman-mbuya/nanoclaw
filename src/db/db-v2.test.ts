@@ -95,6 +95,7 @@ describe('agent groups', () => {
     name: 'Test Agent',
     folder: 'test-agent',
     agent_provider: null,
+    model: null,
     created_at: now(),
   });
 
@@ -331,6 +332,7 @@ describe('sessions', () => {
     messaging_group_id: 'mg-1',
     thread_id: null,
     agent_provider: null,
+    model: null,
     status: 'active' as const,
     container_status: 'stopped' as const,
     last_active: null,
@@ -414,6 +416,7 @@ describe('pending questions', () => {
       messaging_group_id: null,
       thread_id: null,
       agent_provider: null,
+      model: null,
       status: 'active',
       container_status: 'stopped',
       last_active: null,

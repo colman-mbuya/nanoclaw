@@ -157,6 +157,12 @@ export interface Session {
   messaging_group_id: string | null;
   thread_id: string | null;
   agent_provider: string | null;
+  /**
+   * Per-session model override. NULL = follow the group model
+   * (`container_configs.model`). Mirrors `agent_provider`. FORK CUSTOMIZATION —
+   * powers per-task model selection. Resolved at spawn by `resolveModel`.
+   */
+  model: string | null;
   status: 'active' | 'closed';
   container_status: 'running' | 'idle' | 'stopped';
   last_active: string | null;

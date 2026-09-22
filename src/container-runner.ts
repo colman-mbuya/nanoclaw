@@ -437,6 +437,19 @@ export function resolveProviderName(
   return (sessionProvider || containerConfigProvider || 'claude').toLowerCase();
 }
 
+/**
+ * Effective model for a session: per-session override → group config → provider
+ * default (undefined lets the provider/SDK pick its own default). Mirrors
+ * `resolveProviderName` but is NOT lowercased — model ids are case-sensitive.
+ * FORK CUSTOMIZATION — per-task/per-session model selection.
+ */
+export function resolveModel(
+  sessionModel: string | null | undefined,
+  containerConfigModel: string | null | undefined,
+): string | undefined {
+  return sessionModel || containerConfigModel || undefined;
+}
+
 async function resolveProviderContribution(
   session: Session,
   agentGroup: AgentGroup,
@@ -506,10 +519,24 @@ export async function buildMounts(
   // read its config but cannot modify it. Composed per group, so 'group-state'
   // read-only rather than 'install-surface': the install-surface rule is an
   // enumerated release-surface allowlist, and this path is under the group.
-  const containerJsonPath = path.join(groupDir, 'container.json');
-  if (fs.existsSync(containerJsonPath)) {
+  //
+  // FORK CUSTOMIZATION: the mounted copy is written PER SESSION (not the shared
+  // groups/<folder>/container.json) so a per-session model override
+  // (sessions.model → resolveModel) reaches only this session's container. The
+  // group file is materialized to a path shared by every session of the group,
+  // so writing a session-specific value there would race between concurrent
+  // same-group containers (e.g. the interactive chat and a scheduled task). The
+  // per-session copy lives under `.context/` — outside the /workspace mount —
+  // and is byte-identical to the group file except for the resolved model.
+  if (fs.existsSync(path.join(groupDir, 'container.json'))) {
+    const sessionModel = resolveModel(session.model, containerConfig.model);
+    const perSessionConfig = { ...containerConfig, model: sessionModel };
+    const contextDir = path.join(DATA_DIR, 'v2-sessions', agentGroup.id, '.context');
+    fs.mkdirSync(contextDir, { recursive: true });
+    const sessionContainerJson = path.join(contextDir, `${session.id}.container.json`);
+    fs.writeFileSync(sessionContainerJson, JSON.stringify(perSessionConfig, null, 2) + '\n');
     mounts.push({
-      hostPath: containerJsonPath,
+      hostPath: sessionContainerJson,
       containerPath: '/workspace/agent/container.json',
       readonly: true,
       mountClass: 'group-state',

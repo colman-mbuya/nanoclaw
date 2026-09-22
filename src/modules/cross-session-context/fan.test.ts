@@ -61,6 +61,7 @@ function session(
     messaging_group_id: mgId,
     thread_id: threadId,
     agent_provider: null,
+    model: null,
     status,
     container_status: 'stopped',
     last_active: null,

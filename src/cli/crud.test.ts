@@ -216,6 +216,7 @@ describe('genericCreate postCommit hook', () => {
       messaging_group_id: null,
       thread_id: null,
       agent_provider: null,
+      model: null,
       status: 'active',
       container_status: 'running',
       last_active: new Date().toISOString(),

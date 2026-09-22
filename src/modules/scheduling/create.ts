@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { CronExpressionParser } from 'cron-parser';
 
 import { TIMEZONE } from '../../config.js';
+import { updateSession } from '../../db/sessions.js';
 import type { TaskRecord } from '../../mailbox/index.js';
 import { resolveTaskSession, withMailboxSession } from '../../session-manager.js';
 import { parseZonedToUtc } from '../../timezone.js';
@@ -132,10 +133,17 @@ export function prepareScheduledTask(input: {
 export async function createScheduledTask(
   agentGroupId: string,
   task: PreparedScheduledTask,
-  options?: { status?: 'pending' | 'paused'; originSessionId?: string | null },
+  options?: { status?: 'pending' | 'paused'; originSessionId?: string | null; model?: string | null },
 ): Promise<{ session: { id: string; agent_group_id: string }; row: ScheduledTaskRow }> {
   const id = makeTaskId(task.name);
   const { session } = await resolveTaskSession(agentGroupId, id);
+
+  // Per-task model override (FORK CUSTOMIZATION): pin this task's dedicated
+  // session to a model. `undefined` leaves it unset (follow the group model);
+  // `null` explicitly clears any prior override.
+  if (options && 'model' in options) {
+    await updateSession(session.id, { model: options.model ?? null });
+  }
 
   const row = await withMailboxSession(agentGroupId, session.id, async (db) => {
     await db.insertTask({

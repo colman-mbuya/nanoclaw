@@ -87,6 +87,7 @@ describe('groups CLI delete cascades dependent rows (#2525)', () => {
       messaging_group_id: null,
       thread_id: null,
       agent_provider: null,
+      model: null,
       status: 'active',
       container_status: 'stopped',
       last_active: null,
