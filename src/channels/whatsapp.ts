@@ -47,6 +47,7 @@ import { log } from '../log.js';
 // (outbound voice-note reply). Plain function libraries, not registry modules.
 import { isVoiceMessage, transcribeAudioFile } from '../modules/voice-transcription/index.js';
 import { markInboundVoice, shouldMirrorVoice, synthesizeSpeech } from '../modules/tts-mirror/index.js';
+import { createClanBridge } from './clan-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
 import type {
@@ -612,6 +613,23 @@ registerChannelAdapter('whatsapp', {
       return { attachments: results, failures };
     }
 
+    // Clan messenger connection. FORK CUSTOMIZATION.
+    const clanBridge = createClanBridge({
+      dir: path.join(DATA_DIR, 'clan-bridge'),
+      isConnected: () => connected,
+      metadata: getNormalizedGroupMetadata,
+      allGroups: async () =>
+        Object.entries(await sock.groupFetchAllParticipating()).map(([jid, m]) => ({ jid, name: m.subject })),
+      toPhone: translateJid,
+      ownIds: () => [botPhoneJid, botLidUser && `${botLidUser}@lid`].filter((x): x is string => !!x),
+      send: async (jid, { text, mentions, image }) => {
+        if (!image) return sendRawMessage(jid, text, mentions);
+        const sent = await sock.sendMessage(jid, { image, caption: text, mentions });
+        if (sent?.key?.id && sent.message) sentMessageCache.set(sent.key.id, sent.message);
+        return sent?.key?.id ?? undefined;
+      },
+    });
+
     async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
       // Throw on disconnect / send error rather than silently queueing. The
       // host's delivery worker has its own retry loop with backoff
@@ -822,6 +840,14 @@ registerChannelAdapter('whatsapp', {
             // Translate LID → phone JID using v7's alt JID from extractAddressingContext
             const chatJid = await translateJid(rawJid, msg.key.remoteJidAlt);
 
+            // Clan groups are post-only: nothing said there is stored or reaches an agent.
+            if (clanBridge.isClanGroup(chatJid)) {
+              if (!msg.key.fromMe && msg.key.participant) {
+                clanBridge.noteName(await translateJid(msg.key.participant, msg.key.participantAlt), msg.pushName);
+              }
+              continue;
+            }
+
             const timestamp = new Date(Number(msg.messageTimestamp) * 1000).toISOString();
             const isGroup = chatJid.endsWith('@g.us');
 
@@ -1001,6 +1027,7 @@ registerChannelAdapter('whatsapp', {
           connectSocket().catch(reject);
         });
 
+        clanBridge.start();
         log.info('WhatsApp adapter initialized');
       },
 
@@ -1141,6 +1168,7 @@ registerChannelAdapter('whatsapp', {
       async teardown() {
         shuttingDown = true;
         connected = false;
+        clanBridge.stop();
         sock?.end(undefined);
         log.info('WhatsApp adapter shut down');
       },
